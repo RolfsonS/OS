@@ -18,6 +18,8 @@
 // #define DEBUG_HEAP_FFSLAB
 // #define DEBUG_HEAP_FPSLAB
 // #define DEBUG_HEAP_FREEAD
+// #define DEBUG_HEAP_HASHI
+
 
 #ifdef DEBUG_HEAP_SLAB 
 	#define heap_debug_slab(...) kprintf(__VA_ARGS__)
@@ -71,6 +73,12 @@
 	#define heap_debug_freead(...) kprintf(__VA_ARGS__)
 #else
 	#define heap_debug_freead(...) do {} while (0)
+#endif
+
+#ifdef DEBUG_HEAP_HASHI
+	#define heap_debug_hashi(...) kprintf(__VA_ARGS__)
+#else
+	#define heap_debug_hashi(...) do {} while (0)
 #endif
 
 /* 11/15/2026 -- Rewriting this for a SLAB allocator.
@@ -176,6 +184,45 @@ static kmem_cache kmem_caches[] = {
 uint32_t heap_start 	= 0xC1000000; 
 uint32_t heap_curr	= 0xC1000000;
 uint32_t heap_end 	= 0xC1000000;
+
+/* My god awful implementation of a hash map (or whatever you want to call it).
+ *
+ * This is used specifically for freeing large allocations after kfree is called. 
+ * In this case, the buffer does not contain the slab itself so we need some way to back track. 
+ *
+ * Will probably need to decide on a better hash in the future, but something simple should work for now. */
+#define HASH_FREE_ENTRIES 0x1F7
+
+typedef struct hash_entry_t {
+	kmem_slab* slab;
+	struct hash_entry_t* next;
+} hash_entry;
+
+hash_entry* free_hashes[HASH_FREE_ENTRIES] = { NULL };
+
+/* Insert an entry into this hash table. 
+ *
+ * alloc_addr is used as the index into the array. */
+static void insert_hash(uint32_t* alloc_addr, kmem_slab* curr_slab) {
+	uint32_t entry_addr = (uint32_t) alloc_addr;
+	heap_debug_hashi("ADDRESS: %x\n", entry_addr);
+
+	/* Create a new hash_entry object. */
+	hash_entry* new_hash = (hash_entry*) fake_kmalloc(sizeof(hash_entry));
+	new_hash -> slab = curr_slab;
+	new_hash -> next = NULL;
+
+	/* Compute the index of the address. */
+	uint16_t index = ((uint32_t) alloc_addr) >> 12;
+	index %= HASH_FREE_ENTRIES;
+	
+	hash_entry **start = free_hashes;
+	while(*start) {
+		heap_debug_hashi("COLL\n");
+		start = &(*start) -> next;
+	} 
+	*start = new_hash;
+}
 
 /* Bitmap specfic helper functions. */
 
@@ -338,7 +385,6 @@ static void add_slab(kmem_cache* cache) {
 static void add_slab_l(kmem_cache* cache) {
 	/* Use our smaller allocator to give use a cache address. */
 	kmem_slab* curr_slab = (kmem_slab*) fake_kmalloc(sizeof(kmem_slab));
-
 	curr_slab -> free = NULL;
 	curr_slab -> parent_cache = cache;
 	curr_slab -> next = NULL;
@@ -361,9 +407,23 @@ static void add_slab_l(kmem_cache* cache) {
 	}
 
 	/* TODO: Add a this entry to the hash map for alloc -> slab translations. */
-	
-	/* Add this slab to the empty queue for now. */
-	
+	insert_hash(curr_slab -> free, curr_slab);
+
+	/* Add this slab to the empty queue for now.
+	 * This code is going to be refactored. */
+	if(!(cache -> empty)) {
+		cache -> empty = curr_slab;
+		curr_slab -> next = curr_slab;
+		curr_slab -> prev = curr_slab;
+	} else {
+		/* l_empty == last empty slab in empty queue */
+		kmem_slab* l_empty = cache -> empty -> prev;
+		l_empty -> next = curr_slab;
+		curr_slab -> next = cache -> empty;
+		curr_slab -> prev = l_empty;
+		cache -> empty -> prev = curr_slab;
+	}
+	curr_slab -> state = NEW;
 }
 
 
@@ -393,7 +453,8 @@ static void init_kmem_caches() {
 
 	/* Initialize the larger memory caches. 
 	 * Each slab points to some other buffer, not a free memory location on the slab. */
-	for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++){
+	for(; cache_num < KMEM_CACHES + 1; cache_num++) {
+	//for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++){
 		curr_cache = kmem_caches + cache_num;
 		curr_cache -> empty = NULL;
 		curr_cache -> full = NULL;
@@ -529,12 +590,12 @@ static void* scan_empty_slab(kmem_cache* curr_cache) {
 static void* kmem_cache_alloc(kmem_cache* curr_cache) {
 	/* If the current cache has a partial queue, prefer that.
 	 * CPU caches will treat us a little better. */
-	uint32_t* free_addr;
+	uint32_t* free_addr = NULL;
 	if(free_addr = (uint32_t*) scan_partial_slab(curr_cache)) {
 		heap_debug_kmemca("USE PARTIAL ADDR: %x\n", free_addr); 
 		return (void*) free_addr;
 	}
-
+	kprintf("Inside size: %d\n", curr_cache -> size);
 	/* If we can not get a partial address, we have to take from a new slab.
 	 * I say take and not create, as it may be the case that a new slab already exist,
 	 * but nothing has been allocated from it just yet. */
@@ -691,9 +752,10 @@ void* fake_kmalloc(size_t size) {
 	if(size == 0) {
 		return NULL;
 	}
-
+	
+	size_t cache_num = 0;
 	/* Find the cache with the smallest chunk that fits this request. */
-	for(size_t cache_num = 0; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++) {
+	for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++) {
 		kmem_cache* curr_cache = kmem_caches + cache_num;
 		if(curr_cache -> size >= size) {
 			return kmem_cache_alloc(curr_cache);
@@ -731,17 +793,15 @@ void init_heap() {
 	heap_end += 0x1000;
 
 	init_kmem_caches();
-	/*
 	uint32_t* ptr1 = (uint32_t*) fake_kmalloc(1024);
-	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
-	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(1024);
-	fake_free(ptr1);
+	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(2048);
+	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(4096);
+/*	fake_free(ptr1);
 	fake_free(ptr2);
 	fake_free(ptr3);
 	ptr1 = (uint32_t*) fake_kmalloc(1024);
 	fake_free(ptr1);
 	*/
-
 }
 
 		
