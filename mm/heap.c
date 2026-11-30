@@ -8,6 +8,7 @@
 
 #include <lib/kprintf.h>
 #include <lib/string.h>
+#include <lib/list.h>
 
 // #define DEBUG_HEAP_SLAB
 // #define DEBUG_HEAP_PARTIAL
@@ -132,10 +133,9 @@ typedef struct kmem_slab_t {
 	struct kmem_cache_t* parent_cache;
 
 	/* Pointer to the next and previous slabs.
-	 * If we have to delete one, just remove from doubly linked list. */
-	struct kmem_slab_t* next;
-	struct kmem_slab_t* prev;
-	
+	 * 11/29/2026 -- This was replaced with a generic list_head struct. */
+	list_head slab_node;
+
 	/* For tracking how many allocated and maximum memory chunks are in a slab. */
 	uint16_t curr_amnt, max_amnt;
 
@@ -157,10 +157,9 @@ typedef struct kmem_cache_t {
 	 * this much memory */
 	uint16_t size;
 
-	/* Pointers to empty, full, and partially used slabs. */
-	kmem_slab* empty; 
-	kmem_slab* full;
-	kmem_slab* partial;
+	/* Pointers to empty, full, and partially used slabs.
+	 * 11/29/2026 -- Each of these were replaced with a sentinel list_head node. */
+	list_head empty, full, partial;
 
 } kmem_cache;
 
@@ -328,8 +327,6 @@ static void add_slab(kmem_cache* cache) {
 	kmem_slab* slab = (kmem_slab*) slab_address;
 	slab -> free = NULL;
 	slab -> parent_cache = cache;
-	slab -> next = NULL;
-	slab -> prev = NULL;
 	slab -> curr_amnt = 0;
 	slab -> max_amnt = 0;
 
@@ -361,23 +358,10 @@ static void add_slab(kmem_cache* cache) {
 	*((uint32_t*) curr_addr) = 0xDEADBEEF;
 	(slab -> max_amnt)++;
 
-	/* Add this slab to the end parent caches empty queue.
-	 * NOTE: cache == slab -> parent_cache here! 
-	 *
-	 * One may also believe that only one empty could exist at a time, 
-	 * however, we must consider the case where memory is freed! */
-	if(!(cache -> empty)) {
-		cache -> empty = slab;
-		slab -> next = slab;
-		slab -> prev = slab;
-	} else {
-		/* l_empty == last empty slab in empty queue */
-		kmem_slab* l_empty = cache -> empty -> prev;
-		l_empty -> next = slab;
-		slab -> next = cache -> empty;
-		slab -> prev = l_empty;
-		cache -> empty -> prev = slab;
-	}
+	/* There was some over complex logic for pointers here.
+	 * This was replaced by the list interface. However, we still just
+	 * add this to the start of the empty queue. */
+	list_add(&slab -> slab_node, &cache -> empty);
 	slab -> state = NEW;
 }		
 
@@ -387,8 +371,6 @@ static void add_slab_l(kmem_cache* cache) {
 	kmem_slab* curr_slab = (kmem_slab*) fake_kmalloc(sizeof(kmem_slab));
 	curr_slab -> free = NULL;
 	curr_slab -> parent_cache = cache;
-	curr_slab -> next = NULL;
-	curr_slab -> prev = NULL;
 	curr_slab -> curr_amnt = 0;
 	curr_slab -> max_amnt = 0;
 	curr_slab -> alloc_bitmap = 0;
@@ -409,23 +391,9 @@ static void add_slab_l(kmem_cache* cache) {
 	/* TODO: Add a this entry to the hash map for alloc -> slab translations. */
 	insert_hash(curr_slab -> free, curr_slab);
 
-	/* Add this slab to the empty queue for now.
-	 * This code is going to be refactored. */
-	if(!(cache -> empty)) {
-		cache -> empty = curr_slab;
-		curr_slab -> next = curr_slab;
-		curr_slab -> prev = curr_slab;
-	} else {
-		/* l_empty == last empty slab in empty queue */
-		kmem_slab* l_empty = cache -> empty -> prev;
-		l_empty -> next = curr_slab;
-		curr_slab -> next = cache -> empty;
-		curr_slab -> prev = l_empty;
-		cache -> empty -> prev = curr_slab;
-	}
+	list_add(&slab -> slab_node, &cache -> empty);
 	curr_slab -> state = NEW;
 }
-
 
 /* Init all the caches. 
  * This involves requesting and mapping memory, then carving the slabs into each of these pages.
@@ -441,25 +409,28 @@ static void init_kmem_caches() {
 	/* Interate through all kmem_caches, initializing the first slabs. */
 	for(; cache_num < KMEM_CACHES; cache_num++) {
 		/* Initialize the first fields of the cache. 
-		 * size and cache_name are already intialized.*/
+		 * size and cache_name are already intialized.
+		 * Use the new list interface. */
 		curr_cache = kmem_caches + cache_num;
-		curr_cache -> empty = NULL;
-		curr_cache -> full = NULL;
-		curr_cache -> partial = NULL;
+		init_list_head(&curr_cache -> empty);
+		init_list_head(&curr_cache -> full);
+		init_list_head(&curr_cache -> partial);
 
 		/* Initialize the first slab, which belongs to this caches empty by default. */
 		add_slab(curr_cache);
 	}
 
 	/* Initialize the larger memory caches. 
-	 * Each slab points to some other buffer, not a free memory location on the slab. */
+	 * Each slab points to some other buffer, not a free memory location on the slab. 
+	 *
+	 * FIXME: Remember to change this when testing the larger allocations again....*/
 	for(; cache_num < KMEM_CACHES + 1; cache_num++) {
 	//for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++){
 		curr_cache = kmem_caches + cache_num;
-		curr_cache -> empty = NULL;
-		curr_cache -> full = NULL;
-		curr_cache -> partial = NULL;
-
+		init_list_head(&curr_cache -> empty);
+		init_list_head(&curr_cache -> full);
+		init_list_head(&curr_cache -> partial);
+		
 		/* Initially allocated 4 slabs of varying sizes seems "fair".
 		 * Decent amount RTG, and do not have to worry about slow allocs right away. */
 		for(size_t inc = 0; inc < INIT_LARGE_SLABS; inc++) {
@@ -474,7 +445,10 @@ static void init_kmem_caches() {
 static void* scan_partial_slab(kmem_cache* curr_cache) {
 	/* Assume we can not find something to begin with. */
 	uint32_t* partial_addr = NULL;
+
 	/* partial_s = partial slab, not to be confused with the SET of partial slabS (with capital S).*/
+	/* TODO: There needs to be a way to do a reverse lookup here.
+	 * As well as a way to check the list is not empty. */
 	kmem_slab* partial_s = curr_cache -> partial;
 	if(!partial_s) {
 		return (void*) NULL;
@@ -484,37 +458,11 @@ static void* scan_partial_slab(kmem_cache* curr_cache) {
 	/* In the case this was the last address, 
 	 * remove from partial and add this to the full queue. */
 	if(*partial_addr == 0xDEADBEEF) {
-		/* Check to see if this is the only element in partial queue.
-		 * We do not allocate a new page/slab here, that is done on demand. */
-		if(partial_s -> next == partial_s) {
-			heap_debug_partial("PARTIAL NOW EMPTY AFTER REMOVING\n");
-			curr_cache -> partial = NULL;
-		} else {
-			/* Remove normally from partial cache. It is important to note,
-			 * the first element in the partial cache always has a free slot, so 
-			 * removal only ever comes from front. */
-			heap_debug_partial("PARTIAL STILL NOT EMPTY AFTER REMOVING\n");
-			curr_cache -> partial = partial_s -> next;
-			curr_cache -> partial -> prev = partial_s -> prev;
-			partial_s -> prev -> next = curr_cache -> partial;
-		}
+		/* Remove from partial queue. */
+		list_del(&partial_s -> slab_node);
 
-		/* Check if full is empty. */
-		if(!(curr_cache -> full)) {
-			heap_debug_partial("FULL IS EMPTY, ADDING\n");
-			curr_cache -> full = partial_s;
-			partial_s -> next = partial_s;
-			partial_s -> prev = partial_s;
-		} else {
-			/* If not the first element, insert at the end
-		 	* l_partial = last full. */
-			heap_debug_partial("FULL IS NOT EMPTY, ADDING");
-			kmem_slab* l_full = curr_cache -> full -> prev;
-			l_full -> next = partial_s;
-			curr_cache -> full -> prev = partial_s;
-			partial_s -> next =  curr_cache -> full;
-			partial_s -> prev = l_full;
-		}
+		/* Add to full queue. */
+		list_add(&partial_s -> slab_node, &curr_cache -> full);
 	}
 
 	/* After that case has been checked, just set this slabs free to the address 
