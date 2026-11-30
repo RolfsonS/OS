@@ -494,34 +494,9 @@ static void* scan_empty_slab(kmem_cache* curr_cache) {
 	uint32_t* empty_addr = curr_slab -> free;
 	
 	/* Remove this slab from empty, and add it to the partial queue. */
-	if(curr_slab -> next == curr_slab) {
-		/* Only curr_slab belongs in empty queue, set it to NULL. */
-		heap_debug_empty("EMPTY EMPTY AFTER DELETING\n");
-		curr_cache -> empty = NULL;
-	} else {
-		/* Remove curr_slab from front of the empty queue. */
-		heap_debug_empty("EMPTY EMPTY FULL AFTER DELETING\n");
-		curr_cache -> empty = curr_slab -> next;
-		curr_slab -> prev -> next = curr_slab -> next;
-		curr_slab -> next -> prev = curr_slab -> prev;
-	}
-
-	if(!(curr_cache -> partial)) {
-		/* Partial is empty case. */
-		heap_debug_empty("PARTIAL IS EMPTY, ADDING\n");
-		curr_cache -> partial = curr_slab;
-		curr_slab -> next = curr_slab;
-		curr_slab -> prev = curr_slab;
-	} else {
-		/* Add to end of partial queue. 
-		 * l_partial == current last partial slab. */
-		heap_debug_empty("PARTIAL IS NOT EMPTY, ADDING\n");
-		kmem_slab* l_partial = curr_cache -> partial -> prev;
-		l_partial -> next = curr_slab;
-		curr_slab -> prev = l_partial;
-		curr_slab -> next = curr_cache -> partial;
-		curr_cache -> partial -> prev = curr_slab;
-	}
+	list_del(&curr_slab -> slab_node);
+	list_add(&curr_slab -> slab_node, &curr_cache -> partial);
+	
 	/* Also set the slabs new free to the next free. */
 	curr_slab -> free = (uint32_t*) *empty_addr;
 	(curr_slab -> curr_amnt)++;
@@ -573,76 +548,23 @@ static void free_slab(kmem_slab* curr_slab, void* free_addr) {
 
 /* Free a memory address and add this slab to the caches partial queue. */
 static void free_full_slab(kmem_cache* curr_cache, kmem_slab* curr_slab, void* free_addr) {
-	/* Remove from the slab from the current full queue. */
-
-	/* This check has been performed a few times by this point. 
-	 * First condition checks checks to see if we are only slab in full queue. */
-	if(curr_slab -> next == curr_slab) {
-		curr_cache -> full = NULL;
-	} else {
-		/* For allocation involving empty -> partial or partial->full, 
-		 * we are guaranteed to be working at the head of the queue. 
-		 * This logic does not apply for the full queues transition to 
-		 * partial, so additional check it required */
-		if(curr_slab == (curr_cache -> full)) {
-			curr_cache -> full = curr_slab -> next;
-		}
-		/* Remove the current slab from where ever it may be in the full queue. */
-		curr_slab -> next -> prev = curr_slab -> prev;
-		curr_slab -> prev -> next = curr_slab -> next;
-	}
-	heap_debug_ffslab("FREEING FULL -> PARTIAL\n");
-	/* Add this slab back into the partial queue, first checking if partial is empty. */
-	if(curr_cache -> partial == NULL) {
-		curr_cache -> partial = curr_slab;
-		curr_slab -> next = curr_slab;
-		curr_slab -> prev = curr_slab;
-	} else {
-		/* Add this slab to end of partial queue. */
-		kmem_slab* l_partial = curr_cache -> partial -> prev;
-		curr_cache -> partial -> prev = curr_slab;
-		curr_slab -> next = curr_cache -> partial;
-		curr_slab -> prev = l_partial;
-		l_partial -> next = curr_slab;
-	}
+	/* Remove from the slab from the current full, and to partial. */
+	list_del(&curr_slab -> slab_node);
+	list_add(&curr_slab -> slab_node, &curr_cache -> partial);
 
 	/* Free this memory in the slab. */
 	free_slab(curr_slab, free_addr);
 }
 
 static void free_partial_slab(kmem_cache* curr_cache, kmem_slab* curr_slab, void* free_addr) {
-	/* Current slab is front of queue, so do nothing. */
-	if(curr_slab -> next == curr_slab) {
-		curr_cache -> partial = NULL;
-	} else {
-		/* As above, multiple partial queues may exist at once after a
-		 * freeing operation, so be careful where you remove from. */
-		if(curr_slab == (curr_cache -> partial)) {
-			curr_cache -> partial = curr_slab -> next;
-		}
-		/* Remove the current slab from where ever it may be in the full queue. */
-		curr_slab -> next -> prev = curr_slab -> prev;
-		curr_slab -> prev -> next = curr_slab -> next;
-	}
-	heap_debug_fpslab("FREEING PARTIAL -> EMPTY\n");
-	/* Add this slab back into the empty queue, first checking if empty is empty. */
-	if(curr_cache -> empty == NULL) {
-		curr_cache -> empty = curr_slab;
-		curr_slab -> next = curr_slab;
-		curr_slab -> prev = curr_slab;
-	} else {
-		/* Add this slab to end of empty queue. */
-		kmem_slab* l_empty = curr_cache -> empty -> prev;
-		curr_cache -> empty -> prev = curr_slab;
-		curr_slab -> next = curr_cache -> empty;
-		curr_slab -> prev = l_empty;
-		l_empty -> next = curr_slab;
-	}
+	/* Remove from partial and add to free. */
+	list_del(&curr_slab -> slab_node);
+	list_add(&curr_slab -> slab_node, &curr_cache -> free);
 
 	/* Free this memory in the slab. */
 	free_slab(curr_slab, free_addr);
 	
-	/* Decrement the current amount of slabs and set this slab to USED. */
+	/* Set this slab to USED. */
 	curr_slab -> state = USED;
 }
 
