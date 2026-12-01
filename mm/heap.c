@@ -215,7 +215,7 @@ static void insert_hash(uint32_t* alloc_addr, kmem_slab* curr_slab) {
 	uint16_t index = ((uint32_t) alloc_addr) >> 12;
 	index %= HASH_FREE_ENTRIES;
 	
-	hash_entry **start = free_hashes;
+	hash_entry **start = &free_hashes[index];
 	while(*start) {
 		heap_debug_hashi("COLL\n");
 		start = &(*start) -> next;
@@ -391,7 +391,7 @@ static void add_slab_l(kmem_cache* cache) {
 	/* TODO: Add a this entry to the hash map for alloc -> slab translations. */
 	insert_hash(curr_slab -> free, curr_slab);
 
-	list_add(&slab -> slab_node, &cache -> empty);
+	//list_add(&slab -> slab_node, &curr_slab -> empty);
 	curr_slab -> state = NEW;
 }
 
@@ -407,7 +407,7 @@ static void init_kmem_caches() {
 	size_t cache_num = 0;
 	kmem_cache* curr_cache = NULL;
 	/* Interate through all kmem_caches, initializing the first slabs. */
-	for(; cache_num < KMEM_CACHES; cache_num++) {
+	for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++) {
 		/* Initialize the first fields of the cache. 
 		 * size and cache_name are already intialized.
 		 * Use the new list interface. */
@@ -424,20 +424,20 @@ static void init_kmem_caches() {
 	 * Each slab points to some other buffer, not a free memory location on the slab. 
 	 *
 	 * FIXME: Remember to change this when testing the larger allocations again....*/
-	for(; cache_num < KMEM_CACHES + 1; cache_num++) {
+	//for(; cache_num < KMEM_CACHES + 1; cache_num++) {
 	//for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++){
-		curr_cache = kmem_caches + cache_num;
-		init_list_head(&curr_cache -> empty);
-		init_list_head(&curr_cache -> full);
-		init_list_head(&curr_cache -> partial);
+	//	curr_cache = kmem_caches + cache_num;
+	//	init_list_head(&curr_cache -> empty);
+	//	init_list_head(&curr_cache -> full);
+	//	init_list_head(&curr_cache -> partial);
 		
 		/* Initially allocated 4 slabs of varying sizes seems "fair".
 		 * Decent amount RTG, and do not have to worry about slow allocs right away. */
-		for(size_t inc = 0; inc < INIT_LARGE_SLABS; inc++) {
+	//	for(size_t inc = 0; inc < INIT_LARGE_SLABS; inc++) {
 			/* add_slab LARGE. Still adds the slab to the empty queue. */
-			add_slab_l(curr_cache);
-		}
-	}
+	//		add_slab_l(curr_cache);
+	//	}
+	//} 
 }
 
 /* Scan the partial slab, looking for a free address to return. 
@@ -445,14 +445,13 @@ static void init_kmem_caches() {
 static void* scan_partial_slab(kmem_cache* curr_cache) {
 	/* Assume we can not find something to begin with. */
 	uint32_t* partial_addr = NULL;
-
-	/* partial_s = partial slab, not to be confused with the SET of partial slabS (with capital S).*/
-	/* TODO: There needs to be a way to do a reverse lookup here.
-	 * As well as a way to check the list is not empty. */
-	kmem_slab* partial_s = curr_cache -> partial;
-	if(!partial_s) {
+	
+	/* Check whether the the partial list is empty.
+	 * If it is, return NULL. If not, obtain the next free address. */
+	if(list_empty(&curr_cache -> partial)) {
 		return (void*) NULL;
 	}
+	kmem_slab* partial_s = list_first_entry(&curr_cache -> partial, struct kmem_slab_t, slab_node);
 	partial_addr = partial_s -> free;
 
 	/* In the case this was the last address, 
@@ -484,13 +483,11 @@ static void* scan_empty_slab(kmem_cache* curr_cache) {
 	 * Things may get interesting after massive slabs... */
 
 	/* If no empties exist, create one. */
-	if(!(curr_cache -> empty)) {	
+	if(list_empty(&curr_cache -> empty)) {	
 		kprintf("ALLOC EMPTY \n");
 		add_slab(curr_cache);
 	}
-
-	/* TODO: We always assume we get memory here... that is obviously not the case. */
-	kmem_slab* curr_slab = curr_cache -> empty;
+	kmem_slab* curr_slab = list_first_entry(&curr_cache -> empty, struct kmem_slab_t, slab_node);
 	uint32_t* empty_addr = curr_slab -> free;
 	
 	/* Remove this slab from empty, and add it to the partial queue. */
@@ -557,9 +554,9 @@ static void free_full_slab(kmem_cache* curr_cache, kmem_slab* curr_slab, void* f
 }
 
 static void free_partial_slab(kmem_cache* curr_cache, kmem_slab* curr_slab, void* free_addr) {
-	/* Remove from partial and add to free. */
+	/* Remove from partial and add to empty. */
 	list_del(&curr_slab -> slab_node);
-	list_add(&curr_slab -> slab_node, &curr_cache -> free);
+	list_add(&curr_slab -> slab_node, &curr_cache -> empty);
 
 	/* Free this memory in the slab. */
 	free_slab(curr_slab, free_addr);
@@ -616,7 +613,8 @@ void* kmalloc(size_t size) {
 }
 
 
-/* Fake function we are using for now... this will eventually replace kmalloc. */
+/* Fake function we are using for now... this will eventually replace kmalloc.
+ * TODO: Add flags to apply to page tables*/
 void* fake_kmalloc(size_t size) {
 	/* If size == 0, they asked for no memory, so return NULL. */
 	if(size == 0) {
@@ -663,10 +661,10 @@ void init_heap() {
 	heap_end += 0x1000;
 
 	init_kmem_caches();
-	uint32_t* ptr1 = (uint32_t*) fake_kmalloc(1024);
-	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(2048);
-	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(4096);
-/*	fake_free(ptr1);
+	/*uint32_t* ptr1 = (uint32_t*) fake_kmalloc(1024);
+	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
+	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(1024);
+	fake_free(ptr1);
 	fake_free(ptr2);
 	fake_free(ptr3);
 	ptr1 = (uint32_t*) fake_kmalloc(1024);

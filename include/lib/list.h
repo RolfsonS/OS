@@ -4,6 +4,19 @@
 /* Wanted to make a general circular doubly linked list class to clean up current implementations
  * in the scheduler and memory manager. */
 
+/* Return a pointer of type, based on member's offset in type. */
+#define container_of(ptr, type, member) ({ 	\
+		const typeof( ((type *)0) -> member) *__mptr = (ptr); \
+		(type *)( (char *)__mptr - offsetof(type,member) );})
+
+/* Get the struct for this entry. */
+#define list_entry(ptr, type, member) 	\
+	container_of(ptr, type, member)
+
+/* Get the first element in the list. */
+#define list_first_entry(ptr, type, member) \
+	list_entry((ptr) -> next, type, member)
+
 /* The main list object that is used for the list. */
 typedef struct list_head_t {
 	struct list_head_t *next, *prev;
@@ -43,6 +56,11 @@ static inline void __list_del(list_head* prev, list_head* next) {
 /* Delete an entry from list. */
 static inline void list_del(list_head* entry) {
 	__list_del(entry -> prev, entry -> next);
+}
+
+/* Check whether a list is empty. */
+static inline uint8_t list_empty(const list_head* head) {
+	return head -> next == head;
 }
 
 #endif
