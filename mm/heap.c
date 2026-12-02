@@ -13,13 +13,13 @@
 // #define DEBUG_HEAP_SLAB
 // #define DEBUG_HEAP_PARTIAL
 // #define DEBUG_HEAP_EMPTY
-// #define DEBUG_HEAP_KMEMCA
+#define DEBUG_HEAP_KMEMCA
 // #define DEBUG_HEAP_FREE
 // #define DEBUG_HEAP_KMEMCF
 // #define DEBUG_HEAP_FFSLAB
 // #define DEBUG_HEAP_FPSLAB
 // #define DEBUG_HEAP_FREEAD
-// #define DEBUG_HEAP_HASHI
+//#define DEBUG_HEAP_HASHI
 
 
 #ifdef DEBUG_HEAP_SLAB 
@@ -407,7 +407,7 @@ static void init_kmem_caches() {
 	size_t cache_num = 0;
 	kmem_cache* curr_cache = NULL;
 	/* Interate through all kmem_caches, initializing the first slabs. */
-	for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++) {
+	for(; cache_num < KMEM_CACHES; cache_num++) {
 		/* Initialize the first fields of the cache. 
 		 * size and cache_name are already intialized.
 		 * Use the new list interface. */
@@ -424,20 +424,20 @@ static void init_kmem_caches() {
 	 * Each slab points to some other buffer, not a free memory location on the slab. 
 	 *
 	 * FIXME: Remember to change this when testing the larger allocations again....*/
-	//for(; cache_num < KMEM_CACHES + 1; cache_num++) {
+	for(; cache_num < KMEM_CACHES + 1; cache_num++) {
 	//for(; cache_num < KMEM_CACHES + KMEM_CACHES_L; cache_num++){
-	//	curr_cache = kmem_caches + cache_num;
-	//	init_list_head(&curr_cache -> empty);
-	//	init_list_head(&curr_cache -> full);
-	//	init_list_head(&curr_cache -> partial);
+		curr_cache = kmem_caches + cache_num;
+		init_list_head(&curr_cache -> empty);
+		init_list_head(&curr_cache -> full);
+		init_list_head(&curr_cache -> partial);
 		
 		/* Initially allocated 4 slabs of varying sizes seems "fair".
 		 * Decent amount RTG, and do not have to worry about slow allocs right away. */
-	//	for(size_t inc = 0; inc < INIT_LARGE_SLABS; inc++) {
+		for(size_t inc = 0; inc < INIT_LARGE_SLABS; inc++) {
 			/* add_slab LARGE. Still adds the slab to the empty queue. */
-	//		add_slab_l(curr_cache);
-	//	}
-	//} 
+			add_slab_l(curr_cache);
+		}
+	} 
 }
 
 /* Scan the partial slab, looking for a free address to return. 
@@ -475,6 +475,14 @@ static void* scan_partial_slab(kmem_cache* curr_cache) {
 	return (void*) partial_addr;
 }	
 
+/* Scan the large partial slab.
+ * Consider addition to the full list. */
+static void* scan_partial_slab_l(kmem_cache* curr_cache) {
+	return (void*) 1; 
+}
+
+
+
 /* Take an address from an existing empty slab and move it to the partial queue, or 
  * create a new empty slab (also moving it). */
 static void* scan_empty_slab(kmem_cache* curr_cache) {
@@ -506,22 +514,50 @@ static void* scan_empty_slab(kmem_cache* curr_cache) {
 	return (void*) empty_addr;
 }
 
+/* Scan or create an empty slab, if none exist.
+ * Consider addition to the full list */
+static void* scan_empty_slab_l(kmem_cache* curr_cache) {
+	return (void*) 1;
+}
+
+
 /* Return the first memory segment from the current kmem_cache. */
 static void* kmem_cache_alloc(kmem_cache* curr_cache) {
 	/* If the current cache has a partial queue, prefer that.
-	 * CPU caches will treat us a little better. */
+	 * CPU caches may treat us a little better. */
 	uint32_t* free_addr = NULL;
-	if(free_addr = (uint32_t*) scan_partial_slab(curr_cache)) {
-		heap_debug_kmemca("USE PARTIAL ADDR: %x\n", free_addr); 
-		return (void*) free_addr;
-	}
-	kprintf("Inside size: %d\n", curr_cache -> size);
-	/* If we can not get a partial address, we have to take from a new slab.
-	 * I say take and not create, as it may be the case that a new slab already exist,
-	 * but nothing has been allocated from it just yet. */
-	if(free_addr = (uint32_t*) scan_empty_slab(curr_cache)) {
-		heap_debug_kmemca("USE EMPTY ADDR: %x\n", free_addr);
-		return (void*) free_addr;
+
+	/* Size of the cache determines whether to call the large or small allocator.
+	 * FIXME: I really do not like this hard coded value...*/
+	heap_debug_kmemca("Inside size: %d\n", curr_cache -> size);
+	if(curr_cache -> size <= 256) {
+		if(free_addr = (uint32_t*) scan_partial_slab(curr_cache)) {
+			heap_debug_kmemca("USE PARTIAL ADDR: %x\n", free_addr); 
+			return (void*) free_addr;
+		}
+	
+		/* If we can not get a partial address, we have to take from a new slab.
+		* I say take and not create, as it may be the case that a new slab already exist,
+	 	* but nothing has been allocated from it just yet. */
+		if(free_addr = (uint32_t*) scan_empty_slab(curr_cache)) {
+			heap_debug_kmemca("USE EMPTY ADDR: %x\n", free_addr);
+			return (void*) free_addr;
+		}
+	} else {
+		/* Repeat the same process, calling the larger scanners. */
+		if(free_addr = (uint32_t*) scan_partial_slab_l(curr_cache)) {
+			heap_debug_kmemca("USE PARTIAL LARGE ADDR: %x\n", free_addr); 
+			return (void*) free_addr;
+		}
+		kprintf("Inside size: %d\n", curr_cache -> size);
+	
+		/* If we can not get a partial address, we have to take from a new slab.
+		* I say take and not create, as it may be the case that a new slab already exist,
+	 	* but nothing has been allocated from it just yet. */
+		if(free_addr = (uint32_t*) scan_empty_slab_l(curr_cache)) {
+			heap_debug_kmemca("USE EMPTY LARGE ADDR: %x\n", free_addr);
+			return (void*) free_addr;
+		}
 	}
 
 	/* Nothing found, force the calling func to deal with it. */
@@ -661,8 +697,8 @@ void init_heap() {
 	heap_end += 0x1000;
 
 	init_kmem_caches();
-	/*uint32_t* ptr1 = (uint32_t*) fake_kmalloc(1024);
-	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
+	uint32_t* ptr1 = (uint32_t*) fake_kmalloc(512);
+	/*uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
 	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(1024);
 	fake_free(ptr1);
 	fake_free(ptr2);
