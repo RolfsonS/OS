@@ -13,14 +13,15 @@
 // #define DEBUG_HEAP_SLAB
 // #define DEBUG_HEAP_PARTIAL
 // #define DEBUG_HEAP_EMPTY
-#define DEBUG_HEAP_KMEMCA
+//#define DEBUG_HEAP_KMEMCA
 // #define DEBUG_HEAP_FREE
 // #define DEBUG_HEAP_KMEMCF
 // #define DEBUG_HEAP_FFSLAB
 // #define DEBUG_HEAP_FPSLAB
 // #define DEBUG_HEAP_FREEAD
 //#define DEBUG_HEAP_HASHI
-
+#define DEBUG_HEAP_ALLCLS
+#define DEBUG_HEAP_ALLELS
 
 #ifdef DEBUG_HEAP_SLAB 
 	#define heap_debug_slab(...) kprintf(__VA_ARGS__)
@@ -81,6 +82,19 @@
 #else
 	#define heap_debug_hashi(...) do {} while (0)
 #endif
+
+#ifdef DEBUG_HEAP_ALLCLS
+	#define heap_debug_allcls(...) kprintf(__VA_ARGS__)
+#else
+	#define heap_debug_allcls(...) do {} while (0)
+#endif
+
+#ifdef DEBUG_HEAP_ALLELS
+	#define heap_debug_allels(...) kprintf(__VA_ARGS__)
+#else
+	#define heap_debug_allels(...) do {} while (0)
+#endif
+
 
 /* 11/15/2026 -- Rewriting this for a SLAB allocator.
  * I don't expect this to be super similar to Linux (obviously), but the current "bump" allocator 
@@ -373,7 +387,9 @@ static void add_slab_l(kmem_cache* cache) {
 	curr_slab -> parent_cache = cache;
 	curr_slab -> curr_amnt = 0;
 	curr_slab -> max_amnt = 0;
-	curr_slab -> alloc_bitmap = 0;
+
+	/* Set everything in the allocation bitmap to 1 for free. */
+	curr_slab -> alloc_bitmap = 0xFF;
 
 	/* Determine how much memory to request.
 	 *
@@ -391,7 +407,7 @@ static void add_slab_l(kmem_cache* cache) {
 	/* TODO: Add a this entry to the hash map for alloc -> slab translations. */
 	insert_hash(curr_slab -> free, curr_slab);
 
-	//list_add(&slab -> slab_node, &curr_slab -> empty);
+	list_add(&curr_slab -> slab_node, &cache -> empty);
 	curr_slab -> state = NEW;
 }
 
@@ -415,7 +431,6 @@ static void init_kmem_caches() {
 		init_list_head(&curr_cache -> empty);
 		init_list_head(&curr_cache -> full);
 		init_list_head(&curr_cache -> partial);
-
 		/* Initialize the first slab, which belongs to this caches empty by default. */
 		add_slab(curr_cache);
 	}
@@ -478,10 +493,57 @@ static void* scan_partial_slab(kmem_cache* curr_cache) {
 /* Scan the large partial slab.
  * Consider addition to the full list. */
 static void* scan_partial_slab_l(kmem_cache* curr_cache) {
-	return (void*) 1; 
+	/* If we can not find anything on the partial cache, return. */
+	if(list_empty(&curr_cache -> partial)) {
+		heap_debug_allcls("EMPTY LARGE PARTIAL\n");
+		return (void*) NULL;
+	}
+
+	/* Not empty, so obtain the first slab in the partial cache. */
+	kmem_slab* partial_s = list_first_entry(&curr_cache -> partial, struct kmem_slab_t, slab_node);
+	
+	/* We need to obtain the size of this slab, the start of the free memory, and the bitmap. */
+	uint32_t partial_addr = (uint32_t)partial_s -> free;
+	uint16_t size = curr_cache -> size;
+	uint8_t bitmap = partial_s -> alloc_bitmap;
+
+	/* As this is in the partial list, we know at least one buffer must be free
+	 * in a slab. So, start at the rightmost bit, with a 1 indicating it is free. */
+	uint8_t bitmap_elements = PAGE_SIZE / (size);
+	uint32_t* free_addr = NULL;
+	uint8_t bm_right = bitmap_elements - 1;
+	size_t curr = 0;
+        for(; curr < bitmap_elements; curr++) {
+		if(bitmap & 0x1) {
+			free_addr = (uint32_t*) (partial_addr + (size * bm_right));
+			heap_debug_allcls("LARGE PARTIAL, ADDR: %x\n", free_addr);
+			break;
+		}
+		bm_right--;
+		bitmap = bitmap >> 1;
+	}
+	
+	/* Update bitmap and check if the bitmap is full.
+	 * If so, remove from the partial and add to full queue. */
+	uint8_t curr_pos = 0x1 << curr;
+	partial_s -> alloc_bitmap &= ~curr_pos;
+	uint8_t check_bm = partial_s -> alloc_bitmap;
+	uint8_t full = 0x0;
+	for(size_t i = 0; i < bitmap_elements; i++) {
+		if(check_bm & 0x1) {
+			full = 0x1;
+			break;
+		}
+		check_bm = check_bm >> 1;
+	}
+	if(full) { 
+		list_del(&partial_s -> slab_node);
+		list_add(&partial_s -> slab_node, &curr_cache -> full);
+	}
+		
+	/* Return the found address. */
+	return (void*) free_addr;
 }
-
-
 
 /* Take an address from an existing empty slab and move it to the partial queue, or 
  * create a new empty slab (also moving it). */
@@ -517,7 +579,35 @@ static void* scan_empty_slab(kmem_cache* curr_cache) {
 /* Scan or create an empty slab, if none exist.
  * Consider addition to the full list */
 static void* scan_empty_slab_l(kmem_cache* curr_cache) {
-	return (void*) 1;
+	/* If nothing is in empty queue, request an empty slab. */
+	if(list_empty(&curr_cache -> empty)) {
+		heap_debug_allels("ADDING SLAB TO LARGE EMPTY\n");
+		add_slab_l(curr_cache);
+	}
+	kmem_slab* empty_s = list_first_entry(&curr_cache -> empty, struct kmem_slab_t, slab_node);
+
+	/* The free address is always going to be the *free in the slab.
+	 * However, we must still indicate this in the BM, which is involved.
+	 * For these allocations, add to partial.
+	 * For allocations >= PAGE_SIZE, we do not care (straight to full). */
+	uint32_t cache_size = curr_cache -> size;
+	heap_debug_allels("SIZE: %d\n", cache_size);
+	if(cache_size < PAGE_SIZE) {
+		uint8_t bitmap_elements = PAGE_SIZE / (cache_size);
+		/* Set *free to allocated. */
+		uint8_t bm_pos = 1 << (bitmap_elements - 1);
+		empty_s -> alloc_bitmap &= ~bm_pos;
+		list_del(&empty_s -> slab_node);
+		list_add(&empty_s -> slab_node, &curr_cache -> partial);
+	} else {
+		list_del(&empty_s -> slab_node);
+		list_add(&empty_s -> slab_node, &curr_cache -> full);
+	}
+
+	/* Set the slabs state and return the address. */
+	empty_s -> state = IN_USE;
+	uint32_t* free_addr = empty_s -> free;
+	return (void*) free_addr;
 }
 
 
@@ -549,7 +639,6 @@ static void* kmem_cache_alloc(kmem_cache* curr_cache) {
 			heap_debug_kmemca("USE PARTIAL LARGE ADDR: %x\n", free_addr); 
 			return (void*) free_addr;
 		}
-		kprintf("Inside size: %d\n", curr_cache -> size);
 	
 		/* If we can not get a partial address, we have to take from a new slab.
 		* I say take and not create, as it may be the case that a new slab already exist,
@@ -697,9 +786,10 @@ void init_heap() {
 	heap_end += 0x1000;
 
 	init_kmem_caches();
+	//uint32_t* ptr0 = (uint32_t*) fake_kmalloc(256);
 	uint32_t* ptr1 = (uint32_t*) fake_kmalloc(512);
-	/*uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
-	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(1024);
+	//uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
+	/*uint32_t* ptr3 = (uint32_t*) fake_kmalloc(1024);
 	fake_free(ptr1);
 	fake_free(ptr2);
 	fake_free(ptr3);
