@@ -592,11 +592,17 @@ static void* scan_empty_slab_l(kmem_cache* curr_cache) {
 	 * For allocations >= PAGE_SIZE, we do not care (straight to full). */
 	uint32_t cache_size = curr_cache -> size;
 	heap_debug_allels("SIZE: %d\n", cache_size);
+
 	if(cache_size < PAGE_SIZE) {
 		uint8_t bitmap_elements = PAGE_SIZE / (cache_size);
+		heap_debug_allels("BM ELE: %d\n", bitmap_elements);
+
 		/* Set *free to allocated. */
 		uint8_t bm_pos = 1 << (bitmap_elements - 1);
+		heap_debug_allels("BM ELE: %b\n", bm_pos);
+		
 		empty_s -> alloc_bitmap &= ~bm_pos;
+		heap_debug_allels("NBM: %b\n", empty_s -> alloc_bitmap);
 		list_del(&empty_s -> slab_node);
 		list_add(&empty_s -> slab_node, &curr_cache -> partial);
 	} else {
