@@ -13,15 +13,16 @@
 // #define DEBUG_HEAP_SLAB
 // #define DEBUG_HEAP_PARTIAL
 // #define DEBUG_HEAP_EMPTY
-//#define DEBUG_HEAP_KMEMCA
+// #define DEBUG_HEAP_KMEMCA
 // #define DEBUG_HEAP_FREE
 // #define DEBUG_HEAP_KMEMCF
 // #define DEBUG_HEAP_FFSLAB
 // #define DEBUG_HEAP_FPSLAB
 // #define DEBUG_HEAP_FREEAD
-//#define DEBUG_HEAP_HASHI
-#define DEBUG_HEAP_ALLCLS
-#define DEBUG_HEAP_ALLELS
+// #define DEBUG_HEAP_HASHI
+// #define DEBUG_HEAP_ALLCLS
+// #define DEBUG_HEAP_ALLELS
+// #define DEBUG_HEAP_LFREE
 
 #ifdef DEBUG_HEAP_SLAB 
 	#define heap_debug_slab(...) kprintf(__VA_ARGS__)
@@ -93,6 +94,12 @@
 	#define heap_debug_allels(...) kprintf(__VA_ARGS__)
 #else
 	#define heap_debug_allels(...) do {} while (0)
+#endif
+
+#ifdef DEBUG_HEAP_LFREE
+	#define heap_debug_lfree(...) kprintf(__VA_ARGS__)
+#else
+	#define heap_debug_lfree(...) do {} while (0)
 #endif
 
 
@@ -235,6 +242,31 @@ static void insert_hash(uint32_t* alloc_addr, kmem_slab* curr_slab) {
 		start = &(*start) -> next;
 	} 
 	*start = new_hash;
+}
+
+/* Remove an entry from the hash map. 
+ * This occurs after a kfree call, where the slabs entries are
+ * no longer needed to track an address. */
+static void remove_hash(uint32_t* addr) {
+	/* Obtain the hash entry. */
+	uint32_t addr_int = (uint32_t) addr;
+	uint32_t index = addr_int >> 12; 
+	index %= HASH_FREE_ENTRIES;
+	hash_entry **match = &free_hashes[index];
+
+	/* Find the entry, remove and free it. */
+	while(*match) {
+		hash_entry *curr = *match;
+		uint32_t compare = (uint32_t) curr -> slab -> free;
+		if(compare == addr_int) {
+			/* Change this entry and free the memory.*/
+			*match = curr -> next;
+			fake_free(curr);
+			return;
+		}
+		match = &curr -> next;
+	}
+
 }
 
 /* Check to see whether a memory address belong to a slab via hash.
@@ -425,9 +457,7 @@ static void add_slab_l(kmem_cache* cache) {
 		curr_slab -> free = page_alloc();
 	}
 
-	/* TODO: Add a this entry to the hash map for alloc -> slab translations. */
-	insert_hash(curr_slab -> free, curr_slab);
-
+	/* Add to the caches empty list. */
 	list_add(&curr_slab -> slab_node, &cache -> empty);
 	curr_slab -> state = NEW;
 }
@@ -631,6 +661,8 @@ static void* scan_empty_slab_l(kmem_cache* curr_cache) {
 		list_del(&empty_s -> slab_node);
 		list_add(&empty_s -> slab_node, &curr_cache -> full);
 	}
+	/* Use to add this to the hash mapping when initialized, now add when allocated instead. */
+	insert_hash(empty_s -> free, empty_s);
 
 	/* Set the slabs state and return the address. */
 	empty_s -> state = IN_USE;
@@ -735,15 +767,16 @@ static void kmem_cache_free_l(kmem_slab* curr_slab, void* free_addr) {
 	uint32_t shifted_loc = ((uint32_t) free_addr) % PAGE_SIZE;
 	uint8_t upd_bm_pos = (shifted_loc / cache_size) + 1;
 	uint8_t upd_bitmask = 0x01 << num_of_entries;
+	heap_debug_lfree("FREEING: %x, BM BEF: %b, ", (uint32_t*)free_addr, curr_bm);
 	
-	/* Determine whether the current slab was on the empty list. 
+	/* Determine whether the current slab was on the full list. 
 	 * Assume it is to start. */
-	uint8_t is_empty = 0x1;
+	uint8_t is_full = 0x1;
 	uint8_t shift_amnts = num_of_entries;
 	while(shift_amnts) {
 		/* Continuously check rightmost bit for 1. */
 		if(curr_bm & 0x1) {
-			is_empty = 0x0;
+			is_full = 0x0;
 			break;
 		}
 		curr_bm >>= 1;
@@ -755,13 +788,56 @@ static void kmem_cache_free_l(kmem_slab* curr_slab, void* free_addr) {
 		upd_bitmask >>= 1; 
 		upd_bm_pos--;
 	}
-
 	/* Apply the bitmask and get it back to perform checks. */
 	curr_slab -> alloc_bitmap |= upd_bitmask;	
 	curr_bm = curr_slab -> alloc_bitmap;
-	
+	heap_debug_lfree("BM AFTER: %b, ", curr_bm);
 
-	kprintf("Shifted LOC: %b\n", curr_bm);
+	/* Now we need to check to see if the bitmask is empty. */
+	uint8_t is_empty = 0x1;
+	shift_amnts = num_of_entries;
+	while(shift_amnts) {
+		/* If we read a 0, there is still an allocations. */
+		if(!(curr_bm & 0x1)) {
+			is_empty = 0x0;
+			break;
+		}
+		curr_bm >>= 1;
+		shift_amnts--;
+	}
+
+	/* If we are a large block, we know we were on the full queue, as there is only
+	 * one allocation to take place. So remove and add to the empty queue. */
+	if(cache_size >= PAGE_SIZE) {
+		/* Also, remove the hash mapping. */
+		remove_hash((uint32_t*)free_addr);
+		list_del(&curr_slab -> slab_node);
+		list_add(&curr_slab -> slab_node, &curr_cache -> empty);
+		heap_debug_lfree("LARGE CASE\n");
+		return;
+	}
+
+	/* In the case we were full, we move from full -> partial. 
+	 * Do not modify hash in this case, as some addresses are still allocated. */
+	if(is_full) {
+		list_del(&curr_slab -> slab_node);
+		list_add(&curr_slab -> slab_node, &curr_cache -> partial);
+		heap_debug_lfree("F to P\n");
+		return;
+	}
+
+	/* If we are now empty, partial -> empty, and remove hash.
+	 * Also, change the slabs state to USED. */
+	if(is_empty) {
+		remove_hash((uint32_t*)free_addr);
+		list_del(&curr_slab -> slab_node);
+		list_add(&curr_slab -> slab_node, &curr_cache -> empty);
+		curr_slab -> state = USED;
+		heap_debug_lfree("P to E\n");
+		return;
+	}
+
+	heap_debug_lfree("P to P\n");
 }
 
 /* Free a memory address from a "small" slab (512 bytes MAX). 
@@ -866,18 +942,14 @@ void init_heap() {
 	heap_end += 0x1000;
 
 	init_kmem_caches();
-	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
-	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(1024);
+	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(2048);
+	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(2048);
+	uint32_t* ptr4 = (uint32_t*) fake_kmalloc(2048);
+	uint32_t* ptr5 = (uint32_t*) fake_kmalloc(2048);
 	fake_free(ptr2);
 	fake_free(ptr3);
-//	uint32_t* ptr4 = (uint32_t*) fake_kmalloc(1024);
-//	uint32_t* ptr5 = (uint32_t*) fake_kmalloc(1024);
-	/*fake_free(ptr1);
-	fake_free(ptr2);
-	fake_free(ptr3);
-	ptr1 = (uint32_t*) fake_kmalloc(1024);
-	fake_free(ptr1);
-	*/
+	fake_free(ptr4);
+	fake_free(ptr5);
 }
 
 	
