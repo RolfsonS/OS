@@ -378,9 +378,9 @@ static void rx_poll(void) {
 		clear_rx(head);
 
 		/* Increment rx_descriptor, update status, and increment global copy of rx_head. */
-		head++;
 		status = head -> status;
 		rx_head = (rx_head + 1) % RX_DESCRIPTORS;
+		head = rx_ring + rx_head;
 	}
 }
 
