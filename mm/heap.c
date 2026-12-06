@@ -739,8 +739,16 @@ static void kmem_cache_free_l(kmem_slab* curr_slab, void* free_addr) {
 	/* Determine whether the current slab was on the empty list. 
 	 * Assume it is to start. */
 	uint8_t is_empty = 0x1;
-	uint8_t f
-
+	uint8_t shift_amnts = num_of_entries;
+	while(shift_amnts) {
+		/* Continuously check rightmost bit for 1. */
+		if(curr_bm & 0x1) {
+			is_empty = 0x0;
+			break;
+		}
+		curr_bm >>= 1;
+		shift_amnts--;
+	}
 
 	/* Create the bitmask to update the current bitmask. */
 	while(upd_bm_pos) {
@@ -751,7 +759,7 @@ static void kmem_cache_free_l(kmem_slab* curr_slab, void* free_addr) {
 	/* Apply the bitmask and get it back to perform checks. */
 	curr_slab -> alloc_bitmap |= upd_bitmask;	
 	curr_bm = curr_slab -> alloc_bitmap;
-
+	
 
 	kprintf("Shifted LOC: %b\n", curr_bm);
 }
