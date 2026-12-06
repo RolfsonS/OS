@@ -719,6 +719,43 @@ static void free_partial_slab(kmem_cache* curr_cache, kmem_slab* curr_slab, void
 	curr_slab -> state = USED;
 }
 
+/* Free a memory address from a large slab. */
+static void kmem_cache_free_l(kmem_slab* curr_slab, void* free_addr) {
+	/* Remove this buffer index from the bitmap.
+	 * Then, pass through the bitmap again, to see if everything has been
+	 * freed. If so, we know we can remove this from our hash map.
+	 * It also may be the case we have to add this to a partial list if full,
+	 * or empty list if we are freeing the final address. */
+	kmem_cache* curr_cache = curr_slab -> parent_cache;
+	uint16_t cache_size = curr_cache -> size;
+	uint8_t num_of_entries = PAGE_SIZE / cache_size;
+	uint8_t curr_bm = curr_slab -> alloc_bitmap;
+
+	/* Calculate the entry to update in the bitmap. */
+	uint32_t shifted_loc = ((uint32_t) free_addr) % PAGE_SIZE;
+	uint8_t upd_bm_pos = (shifted_loc / cache_size) + 1;
+	uint8_t upd_bitmask = 0x01 << num_of_entries;
+	
+	/* Determine whether the current slab was on the empty list. 
+	 * Assume it is to start. */
+	uint8_t is_empty = 0x1;
+	uint8_t f
+
+
+	/* Create the bitmask to update the current bitmask. */
+	while(upd_bm_pos) {
+		upd_bitmask >>= 1; 
+		upd_bm_pos--;
+	}
+
+	/* Apply the bitmask and get it back to perform checks. */
+	curr_slab -> alloc_bitmap |= upd_bitmask;	
+	curr_bm = curr_slab -> alloc_bitmap;
+
+
+	kprintf("Shifted LOC: %b\n", curr_bm);
+}
+
 /* Free a memory address from a "small" slab (512 bytes MAX). 
  * This will not be used for larger allocations where an additional slab 
  * is used to point at the buffer. */
@@ -729,6 +766,7 @@ static void kmem_cache_free(kmem_cache* curr_cache, void* free_addr) {
 	kmem_slab* curr_slab = (kmem_slab*) f_slab;
 	volatile uint16_t curr_alloc = curr_slab -> curr_amnt;
 	volatile uint16_t max_alloc = curr_slab -> max_amnt;
+
 	heap_debug_free("CURR_ALLOC: %d, MAX_ALLOC %d\n", curr_alloc, max_alloc);
 	/* If condition is true, the slab is obviously full */
 	if(curr_alloc == max_alloc) {
@@ -796,13 +834,11 @@ void fake_free(void* free_addr) {
 	 * If not, free it small. */
 	kmem_slab* hit = NULL;
 	if((hit = check_hash(free_slab))) {
-		kprintf("HITTTT\n");
-		kmem_cache_free();
+		kmem_cache_free_l(hit, free_addr);
 		return;
 	}
-	kprintf("NOPE\n");
-
 	heap_debug_free("FREEING ADDRESS: %x AT SLAB: %x\n", (uint32_t*)free_addr, free_slab);
+	
 	/* Do the work to free this address. */
 	kmem_cache* parent_cache = ((kmem_slab*) free_slab) -> parent_cache;
 	/* TODO: Fix the parameter list on this to slab, free (no parent) */
@@ -823,8 +859,8 @@ void init_heap() {
 
 	init_kmem_caches();
 	uint32_t* ptr2 = (uint32_t*) fake_kmalloc(1024);
+	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(1024);
 	fake_free(ptr2);
-	uint32_t* ptr3 = (uint32_t*) fake_kmalloc(512);
 	fake_free(ptr3);
 //	uint32_t* ptr4 = (uint32_t*) fake_kmalloc(1024);
 //	uint32_t* ptr5 = (uint32_t*) fake_kmalloc(1024);
